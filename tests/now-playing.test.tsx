@@ -502,16 +502,6 @@ test('a passing error keeps the song up; a lasting one says what went wrong', as
   await failed.unmount()
 })
 
-test('quiet for 15 minutes, Spotify is asked every 5', async ($, on) => {
-  const { clock, asked } = engine(on, PLAYING_RESULT)
-  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await clock.advance(16 * MIN)
-  const before = asked.length
-  await clock.advance(20 * MIN)
-  expect(asked.length - before).toBeGreaterThanOrEqual(3)
-  expect(asked.length - before).toBeLessThanOrEqual(4)
-})
-
 // A prompt the person sends at the terminal, or one a schedule sends.
 const prompt = (kind: 'composer' | 'scheduled-trigger') => ({
   text: 'hello',
@@ -519,10 +509,13 @@ const prompt = (kind: 'composer' | 'scheduled-trigger') => ({
   origin: { kind },
 }) as const
 
-test('away an hour, it stops asking and says so; a prompt brings it back', async ($, on) => {
+test('quiet 15 minutes, it stops asking and says so; a prompt brings it back', async ($, on) => {
   const { clock, asked } = engine(on, PLAYING_RESULT)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await clock.advance(61 * MIN)
+  await clock.advance(14 * MIN)
+  // Up to then, the usual every 15 seconds: no song shown is older than that.
+  expect(asked.at(-1)).toBeGreaterThanOrEqual(14 * MIN - 15_000)
+  await clock.advance(2 * MIN)
   const before = asked.length
   await clock.advance(30 * MIN)
   expect(asked.length).toBe(before)
@@ -553,7 +546,7 @@ test('away an hour, it stops asking and says so; a prompt brings it back', async
 test('Resume on the paused row asks Spotify again', async ($, on) => {
   const { clock, asked } = engine(on, PLAYING_RESULT)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await clock.advance(61 * MIN)
+  await clock.advance(16 * MIN)
   const before = asked.length
 
   const ui = await $.ui.mount(band('desktop'))

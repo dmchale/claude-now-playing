@@ -33,13 +33,12 @@ const KEEP_MS = 2 * 60_000
 const STALE_MS = 11 * 60_000
 
 // Whether anyone is here: the last prompt sent, row press or app joining, on
-// any session on this computer. Quiet for a while, Spotify is asked less
-// often; away, not at all, until someone is back.
+// any session on this computer. Quiet this long, Spotify isn't asked until
+// someone is back, and the row says so rather than show a song that may
+// have ended long ago.
 const SEEN_KEY = 'seenAt'
 const SEEN_WRITE_MS = 30_000
-const SLOW_AFTER_MS = 15 * 60_000
-const SLOW_MS = 5 * 60_000
-const AWAY_AFTER_MS = 60 * 60_000
+const AWAY_AFTER_MS = 15 * 60_000
 const PAUSED = "Spotify tracking paused · resumes when you're back in Claude"
 // Prompts that mean a person is at the keyboard (or the phone), not a
 // schedule, a notification or another session.
@@ -351,12 +350,9 @@ function feedFrom(v: unknown): Feed {
   }
 }
 
-/** When Spotify is next due, slower while nobody has been here; never while away. */
+/** When Spotify is next due: never while nobody has been here. */
 function dueAt(feed: Feed, t: number): number {
-  const quiet = t - seenAt
-  if (quiet >= AWAY_AFTER_MS) return Infinity
-  if (quiet >= SLOW_AFTER_MS) return Math.max(feed.nextAt, feed.askedAt + SLOW_MS)
-  return feed.nextAt
+  return t - seenAt >= AWAY_AFTER_MS ? Infinity : feed.nextAt
 }
 
 /** When to ask Spotify again after it answered `p` at `t`. */
