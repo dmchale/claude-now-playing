@@ -1,0 +1,6 @@
+{
+  "name": "claude-now-playing",
+  "owner": { "name": "dmchale" },
+  "description": "Now Playing for Claude Code: what's playing on Spotify, in a row above the prompt",
+  "plugins": [{ "name": "now-playing", "source": "./" }]
+}
