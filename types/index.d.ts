@@ -25,6 +25,10 @@ export type Playback = {
   isSaved?: boolean
   /** Something plays, but its rights holder keeps the details from the API. */
   isRestricted?: boolean
+  /** An error saying Spotify is getting too many requests. */
+  isBusy?: boolean
+  /** After an error, when Spotify is asked again, by $.clock.now(). */
+  retryAt?: number
 }
 
 declare module 'claude-code' {
@@ -33,6 +37,8 @@ declare module 'claude-code' {
       playback: Shaped<Playback>
       now: number
       isHidden: boolean
+      /** Nobody has been here for a while: Spotify isn't being asked. */
+      isAway: boolean
       /** A newer version on GitHub than the one running, or null. */
       newer: string | null
     }

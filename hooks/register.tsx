@@ -5,8 +5,45 @@ import type { Playback, Track } from '../types'
 
 // The side-panel pane versions before the row opened; closed if still up.
 const OLD_PANE = 'now-playing'
-const POLL_MS = 10_000
 const TICK_MS = 1_000
+
+// Every session on a computer shares one answer from Spotify, kept in $.store
+// with when Spotify is next due to be asked; whichever session's turn it is
+// asks, and the rest read the answer. Each session looks at it this often (a
+// file on this computer: no request to Spotify).
+const SYNC_MS = 2_000
+const FEED_KEY = 'feed'
+// The asking session holds the others back this long at most, should it close mid-ask.
+const LEASE_MS = 20_000
+// How long until Spotify is asked again: while a song plays, while it is
+// paused or nothing plays, and while it wants a sign-in.
+const PLAYING_MS = 15_000
+const QUIET_MS = 60_000
+const AUTH_MS = 5 * 60_000
+// After an error, a wait that doubles with each one in a row, up to its most:
+// longer when Spotify says it is getting too many requests.
+const BUSY_MS = 60_000
+const BUSY_MAX_MS = 10 * 60_000
+const ERROR_MS = 30_000
+const ERROR_MAX_MS = 5 * 60_000
+const BUSY = /rate.?limit|too many requests|\b429\b/i
+// Through an error, the song Spotify showed this recently stays up.
+const KEEP_MS = 2 * 60_000
+// An answer older than this is not shown when a session starts.
+const STALE_MS = 11 * 60_000
+
+// Whether anyone is here: the last prompt sent, row press or app joining, on
+// any session on this computer. Quiet for a while, Spotify is asked less
+// often; away, not at all, until someone is back.
+const SEEN_KEY = 'seenAt'
+const SEEN_WRITE_MS = 30_000
+const SLOW_AFTER_MS = 15 * 60_000
+const SLOW_MS = 5 * 60_000
+const AWAY_AFTER_MS = 60 * 60_000
+const PAUSED = "Spotify tracking paused · resumes when you're back in Claude"
+// Prompts that mean a person is at the keyboard (or the phone), not a
+// schedule, a notification or another session.
+const PRESENT: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 // Spotify's "Suggest a feature" page, which leads to its Ideas board; no
 // country in the path, so Spotify picks the reader's.
 const FEEDBACK_URL = 'https://support.spotify.com/article/suggest-feature/'
@@ -34,10 +71,12 @@ const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000
 const playback = atom(
   { plugin: 'now-playing', key: 'playback' } as const,
   { status: 'loading', track: null, fetchedAt: 0 } as Playback,
-  { shape: 'playback-2' },
+  { shape: 'playback-3' },
 )
 const now = atom({ plugin: 'now-playing', key: 'now' } as const, 0)
 const isHidden = atom({ plugin: 'now-playing', key: 'isHidden' } as const, false)
+// Nobody here for a while: Spotify isn't asked, and the row says so.
+const isAway = atom({ plugin: 'now-playing', key: 'isAway' } as const, false)
 // A newer version on GitHub than the one running, or null.
 const newer = atom({ plugin: 'now-playing', key: 'newer' } as const, null as string | null)
 
@@ -154,6 +193,10 @@ function fromError(text: string, fetchedAt: number): Playback {
     return { status: 'playing', track: null, fetchedAt, isRestricted: true }
   }
   const said = message ?? text
+  // Too many requests: the wait before the next ask is set from this.
+  if (BUSY.test(said) || BUSY.test(text)) {
+    return { status: 'error', track: null, fetchedAt, message: said, isBusy: true }
+  }
   if (/requires authentication|sign.?in|not authenticated|unauthori[sz]ed|login/i.test(said)) {
     return { status: 'auth', track: null, fetchedAt, message: said }
   }
@@ -192,17 +235,38 @@ function clockText(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+/** How long until `at`, in words for the row: "in 40s", "in 2m". */
+function untilText(at: number | undefined, t: number): string {
+  if (at === undefined || at <= t) return 'shortly'
+  const s = Math.ceil((at - t) / 1000)
+  return s < 60 ? `in ${s}s` : `in ${Math.ceil(s / 60)}m`
+}
+
 // The module's own variables start over on each reload; $.state does not.
 let server: string | undefined
-let isPolling = false
+let isSyncing = false
 // When this session (or this load of the mod) started, by $.clock.now().
 let startedAt = 0
+// Until when this session leaves looking for its connector alone.
+let lookAgainAt = 0
+// The last time anyone was here, on any session (as this one knows it), and
+// when this session last wrote it down for the others.
+let seenAt = 0
+let seenWrittenAt = -Infinity
+// A prompt arrived: the next look records it (a prompt's own path stays quick).
+let isSeenPending = false
+// Retry was pressed: the next look asks Spotify whatever the schedule says.
+let isAskPending = false
+// The shared answer this session shows, by when it was asked.
+let adoptedAt = 0
 
 // Claude Code joins claude.ai connectors a few seconds into a session, and
 // until then Spotify's isn't listed. So for a while after start, a connector
-// not listed yet or not answering yet reads as connecting, asked again often.
+// not listed yet or not answering yet reads as connecting, looked for often.
 const STARTUP_GRACE_MS = 30_000
 const STARTUP_POLL_MS = 2_000
+// After that, a missing connector is looked for this often.
+const LOOK_MS = 30_000
 const CONNECTING = 'Connecting to Spotify…'
 
 /** `isUnlisted`: no Spotify connector listed at all (yet). */
@@ -257,82 +321,237 @@ async function stillConnecting($: EngineInterface, fetchedAt: number) {
   )
 }
 
-/** Asks again every few seconds while the session starts and the row still waits. */
-async function startupPoll($: EngineInterface, timer: { cancel: () => void }) {
-  const t = await $.clock.now()
-  if (t - startedAt >= STARTUP_GRACE_MS) {
-    timer.cancel()
-    return
-  }
-  if ((await read($, playback)).status === 'loading') await poll($)
+/** The answer every session on this computer shares, kept in $.store. */
+type Feed = {
+  playback: Playback | null
+  /** When Spotify was last asked, by any session. */
+  askedAt: number
+  /** When Spotify is next due to be asked. */
+  nextAt: number
+  /** A session is asking until then; the others wait. */
+  askingUntil: number
+  /** Errors in a row, for the wait after the next one. */
+  failures: number
+  /** Times Spotify was asked, all told. */
+  asks: number
 }
 
-/** Asks Spotify what is playing and stores it; one at a time. */
-async function poll($: EngineInterface) {
-  if (isPolling) return
-  // Hidden: no row to feed, so Spotify isn't asked.
-  if (await read($, isHidden)) return
-  isPolling = true
+/** Reads the shared answer, as stored; nothing usable reads as never asked. */
+function feedFrom(v: unknown): Feed {
+  const o = obj(v)
+  const p = obj(o.playback)
+  const isPlayback = typeof p.status === 'string' && typeof p.fetchedAt === 'number' && 'track' in p
+  return {
+    playback: isPlayback ? (p as unknown as Playback) : null,
+    askedAt: num(o.askedAt) ?? 0,
+    nextAt: num(o.nextAt) ?? 0,
+    askingUntil: num(o.askingUntil) ?? 0,
+    failures: num(o.failures) ?? 0,
+    asks: num(o.asks) ?? 0,
+  }
+}
+
+/** When Spotify is next due, slower while nobody has been here; never while away. */
+function dueAt(feed: Feed, t: number): number {
+  const quiet = t - seenAt
+  if (quiet >= AWAY_AFTER_MS) return Infinity
+  if (quiet >= SLOW_AFTER_MS) return Math.max(feed.nextAt, feed.askedAt + SLOW_MS)
+  return feed.nextAt
+}
+
+/** When to ask Spotify again after it answered `p` at `t`. */
+function nextAfter(p: Playback, failures: number, t: number): number {
+  if (p.status === 'error') {
+    const [first, most] = p.isBusy ? [BUSY_MS, BUSY_MAX_MS] : [ERROR_MS, ERROR_MAX_MS]
+    return t + Math.min(most, first * 2 ** Math.max(0, failures - 1))
+  }
+  if (p.status === 'auth') return t + AUTH_MS
+  if (p.status === 'playing' && (p.track?.isPlaying ?? true)) {
+    const track = p.track
+    // Where Spotify says how far in the song is, ask again just after it ends.
+    const left =
+      track?.durationMs !== undefined && track.progressMs !== undefined
+        ? track.durationMs - track.progressMs + 2_000
+        : Infinity
+    return t + Math.max(2_000, Math.min(PLAYING_MS, left))
+  }
+  return t + QUIET_MS // Paused, or nothing playing.
+}
+
+/** Notes that someone is here, for every session on this computer. */
+async function markSeen($: EngineInterface, t: number) {
+  seenAt = Math.max(seenAt, t)
+  await update($, isAway, () => false)
+  if (t - seenWrittenAt < SEEN_WRITE_MS) return
+  seenWrittenAt = t
   try {
-    const fetchedAt = await $.clock.now()
-    const isStarting = fetchedAt - startedAt < STARTUP_GRACE_MS
-    const found = await findServer($)
-    if ('auth' in found) {
-      await update($, playback, (): Playback => ({
-        status: 'auth', track: null, fetchedAt, message: found.auth,
-      }))
-      return
-    }
-    if ('missing' in found) {
-      // Not listed yet may only mean not joined yet; turned off is certain.
-      if (found.isUnlisted && isStarting) {
-        await stillConnecting($, fetchedAt)
-        return
-      }
-      await update($, playback, (): Playback => ({
-        status: 'missing', track: null, fetchedAt, message: found.missing,
-      }))
-      return
-    }
-    if ('error' in found) {
-      if (isStarting) {
-        await stillConnecting($, fetchedAt)
-        return
-      }
-      await update($, playback, (): Playback => ({
-        status: 'error', track: null, fetchedAt, message: found.error,
-      }))
-      return
-    }
-    const result = await $.mcp.call(found.server, 'get_currently_playing', {})
-    const fresh = parse(result, fetchedAt)
-    await update($, playback, prev => ({
-      ...fresh,
-      // Spotify's word on the library, kept lit if the person just saved it.
-      isSaved:
-        (prev.track?.uri !== undefined && prev.track.uri === fresh.track?.uri && prev.isSaved) ||
-        fresh.track?.isSaved,
-    }))
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    const fetchedAt = await $.clock.now()
-    const fresh = fromError(message, fetchedAt)
-    // Look the connector up again next time unless it simply refused this track.
-    if (fresh.status !== 'playing') server = undefined
-    if (fresh.status === 'error' && fetchedAt - startedAt < STARTUP_GRACE_MS) {
-      await stillConnecting($, fetchedAt)
-      return
-    }
-    await update($, playback, (): Playback => fresh)
-  } finally {
-    isPolling = false
+    await $.store.set(SEEN_KEY, t)
+  } catch {
+    seenWrittenAt = -Infinity // The store was busy: the next one writes it.
   }
 }
 
-/** Advances the progress bar between polls while a track plays. */
+/** Shows the shared answer when it is newer than what this session shows. */
+async function adopt($: EngineInterface, feed: Feed, t: number) {
+  const p = feed.playback
+  if (!p || feed.askedAt <= adoptedAt || t - feed.askedAt > STALE_MS) return
+  adoptedAt = feed.askedAt
+  await update($, playback, prev => ({
+    ...p,
+    // Spotify's word on the library, kept lit if the person just saved it.
+    isSaved:
+      (prev.track?.uri !== undefined && prev.track.uri === p.track?.uri && prev.isSaved) ||
+      p.track?.isSaved,
+  }))
+}
+
+/**
+ * This session's way to Spotify, or undefined after the row says why not
+ * (unless another session's answer is showing).
+ */
+async function connectorFor($: EngineInterface, t: number, feed: Feed): Promise<string | undefined> {
+  if (server) return server
+  if (t < lookAgainAt) return undefined
+  const isStarting = t - startedAt < STARTUP_GRACE_MS
+  lookAgainAt = t + (isStarting ? STARTUP_POLL_MS : LOOK_MS)
+  const found = await findServer($)
+  if ('server' in found) return found.server
+  // Another session's answer is current: that shows, not this one's trouble.
+  if (feed.playback && t - feed.askedAt < 2 * PLAYING_MS) return undefined
+  // Not listed or not answering yet may only mean not joined yet; off is certain.
+  if (isStarting && ('error' in found || ('missing' in found && found.isUnlisted))) {
+    await stillConnecting($, t)
+    return undefined
+  }
+  const said: Playback =
+    'auth' in found
+      ? { status: 'auth', track: null, fetchedAt: t, message: found.auth }
+      : 'missing' in found
+        ? { status: 'missing', track: null, fetchedAt: t, message: found.missing }
+        : { status: 'error', track: null, fetchedAt: t, message: found.error }
+  await update($, playback, (): Playback => said)
+  return undefined
+}
+
+// Marks this load's claims, where the store can't write on a condition.
+const TOKEN = Math.random().toString(36).slice(2)
+
+
+/**
+ * Takes this session's turn to ask Spotify, answering the shared answer as it
+ * stood; undefined when another session has the turn or it isn't due.
+ */
+async function takeTurn($: EngineInterface, t: number, isForced: boolean): Promise<Feed | undefined> {
+  // $.store's versioned read and conditional write are newer than some Claude
+  // Code builds, whose get and set take no options (hence the ts-ignores):
+  // there the read answers the plain value, and the plain way below runs.
+  let held: unknown
+  try {
+    // @ts-ignore: no options on earlier builds' $.store.get.
+    held = await $.store.get(FEED_KEY, { isVersioned: true })
+  } catch {
+    held = undefined // The store was busy, or keeps no versions: the plain way below.
+  }
+  const version = isObj(held) && typeof held.version === 'number' ? held.version : undefined
+  const feed = feedFrom(version !== undefined && isObj(held) ? held.value : await $.store.get(FEED_KEY))
+  if (feed.askingUntil > t || (!isForced && t < dueAt(feed, t))) return undefined
+  const mine = { ...feed, askingUntil: t + LEASE_MS, askedBy: TOKEN }
+  if (version !== undefined) {
+    // Lands only if no other session wrote since the read.
+    // @ts-ignore: no options on earlier builds' $.store.set.
+    const landed = obj(await $.store.set(FEED_KEY, mine, { ifVersion: version }))
+    return landed.isSet === true ? feed : undefined
+  }
+  // A Claude Code without versioned writes: write, then read back whose turn it is.
+  await $.store.set(FEED_KEY, mine)
+  return obj(await $.store.get(FEED_KEY)).askedBy === TOKEN ? feed : undefined
+}
+
+/** Asks Spotify what plays, once; an error thrown comes back as its text. */
+async function ask($: EngineInterface, srv: string, t: number) {
+  try {
+    return { fresh: parse(await $.mcp.call(srv, 'get_currently_playing', {}), t), isThrown: false }
+  } catch (err) {
+    return { fresh: fromError(err instanceof Error ? err.message : String(err), t), isThrown: true }
+  }
+}
+
+/**
+ * Looks at the shared answer and shows it; when Spotify is due and no other
+ * session is asking, takes the turn and asks. One at a time per session.
+ */
+async function sync($: EngineInterface) {
+  if (isSyncing) return
+  // Hidden: no row to feed, so this session neither asks nor takes a turn.
+  if (await read($, isHidden)) return
+  isSyncing = true
+  try {
+    const t = await $.clock.now()
+    if (isSeenPending) {
+      isSeenPending = false
+      await markSeen($, t)
+    }
+    const isForced = isAskPending
+    isAskPending = false
+    seenAt = Math.max(seenAt, num(await $.store.get(SEEN_KEY)) ?? 0)
+    let feed = feedFrom(await $.store.get(FEED_KEY))
+    await adopt($, feed, t)
+    const due = isForced ? t : dueAt(feed, t)
+    await update($, isAway, () => due === Infinity)
+    if (t < due || feed.askingUntil > t) return
+
+    const srv = await connectorFor($, t, feed)
+    if (!srv) return
+
+    const claimed = await takeTurn($, t, isForced)
+    if (!claimed) return
+    feed = claimed
+
+    const { fresh, isThrown } = await ask($, srv, t)
+    if (isThrown && fresh.status === 'error' && !fresh.isBusy) {
+      server = undefined // Look the connector up again next time.
+      if (t - startedAt < STARTUP_GRACE_MS) {
+        // Still settling into the session: give the turn back and look again soon.
+        lookAgainAt = t + STARTUP_POLL_MS
+        await $.store.set(FEED_KEY, { ...feed, askingUntil: 0 })
+        await stillConnecting($, t)
+        return
+      }
+    }
+    const isFailure = fresh.status === 'error' || fresh.status === 'auth'
+    const failures = isFailure ? feed.failures + 1 : 0
+    const nextAt = nextAfter(fresh, failures, t)
+    const prev = feed.playback
+    const shown: Playback =
+      fresh.status !== 'error'
+        ? fresh
+        : prev?.track && t - prev.fetchedAt < KEEP_MS
+          ? prev // A passing error: the song stays up.
+          : { ...fresh, retryAt: nextAt }
+    const answered: Feed = {
+      playback: shown,
+      askedAt: t,
+      nextAt,
+      askingUntil: 0,
+      failures,
+      asks: feed.asks + 1,
+    }
+    await adopt($, answered, t)
+    await $.store.set(FEED_KEY, answered)
+  } catch {
+    // The store was busy, or the session is closing: the next look tries again.
+  } finally {
+    isSyncing = false
+  }
+}
+
+/** Advances the progress bar between asks while a track plays, or a countdown. */
 async function tick($: EngineInterface) {
   const p = await read($, playback)
-  if (p.status === 'playing' && p.track?.isPlaying && p.track.progressMs !== undefined) {
+  if (
+    (p.status === 'playing' && p.track?.isPlaying && p.track.progressMs !== undefined) ||
+    p.retryAt !== undefined
+  ) {
     const t = await $.clock.now()
     await update($, now, () => t)
   }
@@ -340,8 +559,15 @@ async function tick($: EngineInterface) {
 
 /** Saves the playing track to the person's Spotify library. */
 async function save($: EngineInterface, track: Track) {
-  if (!server || !track.uri) return
-  const result = await $.mcp.call(server, 'save_to_library', { uri: track.uri })
+  await markSeen($, await $.clock.now())
+  if (!track.uri) return
+  // The song may have come from another session's ask: find this one's connector.
+  const found = server ? { server } : await findServer($)
+  if (!('server' in found)) {
+    $.ui.toast("Couldn't reach Spotify's connector from this session")
+    return
+  }
+  const result = await $.mcp.call(found.server, 'save_to_library', { uri: track.uri })
   if (result.isError) {
     $.ui.toast(`Couldn't save: ${textOf(result).slice(0, 120)}`)
     return
@@ -350,13 +576,22 @@ async function save($: EngineInterface, track: Track) {
   $.ui.toast(`Saved "${track.title}" to your Spotify library`)
 }
 
-/** Polls again now, from a fresh look-up of the connector. */
+/** Asks Spotify now, whatever the schedule, from a fresh look-up of the connector. */
 async function refresh($: EngineInterface) {
+  await markSeen($, await $.clock.now())
   await update($, playback, (prev): Playback =>
     prev.track ? prev : { ...prev, status: 'loading' },
   )
   server = undefined
-  await poll($)
+  lookAgainAt = 0
+  isAskPending = true // Taken by this look, or the next if one is under way.
+  await sync($)
+}
+
+/** Back after being away: Spotify is asked again as usual. */
+async function resume($: EngineInterface) {
+  await markSeen($, await $.clock.now())
+  await sync($)
 }
 
 type Platform = 'macos' | 'windows' | 'wsl' | 'linux' | 'unknown'
@@ -409,6 +644,7 @@ function canOpenHere(surface: string): boolean {
 
 /** Opens the track in Spotify's app when this computer has it, else on the web. */
 async function openTrack($: EngineInterface, track: Track) {
+  await markSeen($, await $.clock.now())
   const platform = host?.platform ?? 'unknown'
   if (hasApp === undefined) hasApp = await findApp($, platform)
 
@@ -505,7 +741,7 @@ async function toggle($: EngineInterface) {
     isKept = false // The store was busy: this session still follows the command.
   }
   if (!hidden) {
-    await poll($) // Spotify wasn't asked while hidden: fill the row now.
+    await sync($) // This session didn't look while hidden: fill the row now.
     return 'Now Playing row shown.'
   }
   return isKept
@@ -528,15 +764,31 @@ export const register: Register = on => {
     await update($, isHidden, () => isStillHidden)
 
     startedAt = await $.clock.now()
+    lookAgainAt = 0
+    adoptedAt = 0
+    // Starting a session is someone being here.
+    await markSeen($, startedAt)
     $.clock.every(TICK_MS, () => void tick($))
-    $.clock.every(POLL_MS, () => void poll($))
-    const fast = $.clock.every(STARTUP_POLL_MS, () => void startupPoll($, fast))
+    $.clock.every(SYNC_MS, () => void sync($))
     // Long sessions look again; the store keeps GitHub to once a day.
     $.clock.every(UPDATE_CHECK_MS / 4, () => void checkForUpdate($))
-    void poll($)
+    void sync($)
     void closeOldPane($)
     void checkForUpdate($)
 
+    return next(e)
+  })
+
+  // A prompt the person sent (not a schedule's, a notification's or another
+  // session's) says they're here; the next look writes it down.
+  on('prompt.submit', ($, e, next) => {
+    if (PRESENT.has(e.origin.kind)) isSeenPending = true
+    return next(e)
+  })
+
+  // So does an app or a phone joining the session.
+  on('session.attach', ($, e, next) => {
+    isSeenPending = true
     return next(e)
   })
 
@@ -564,6 +816,19 @@ export const register: Register = on => {
         <Text color={SPOTIFY_GREEN}>♫</Text>
       )
 
+    if (await read($, isAway)) {
+      // Nobody here for a while: Spotify isn't being asked, so no song is shown.
+      return (
+        <Box flexDirection="row" alignItems="center" gap={1}>
+          {logo}
+          <Text dimColor wrap="truncate-end">
+            {PAUSED}
+          </Text>
+          <Button key="resume" label="Resume" plain dimColor onPress={() => resume($)} />
+        </Box>
+      )
+    }
+
     if (p.status === 'loading') {
       // The first look, or the connector still joining the session.
       return (
@@ -577,12 +842,18 @@ export const register: Register = on => {
     }
 
     if (p.status === 'auth' || p.status === 'error' || p.status === 'missing') {
+      const t = Math.max(await read($, now), p.fetchedAt)
+      const reason = p.message?.replace(/\s+/g, ' ').trim()
       const said =
         p.status === 'missing'
           ? (p.message ?? NO_CONNECTOR)
           : p.status === 'auth'
             ? 'Spotify needs you to sign in'
-            : 'Spotify unavailable'
+            : p.isBusy
+              ? `Spotify is busy · trying again ${untilText(p.retryAt, t)}`
+              : reason
+                ? `Spotify unavailable · ${reason}`
+                : 'Spotify unavailable'
       return (
         <Box flexDirection="row" alignItems="center" gap={1}>
           {logo}

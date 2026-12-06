@@ -61,7 +61,8 @@ type Connector = 'connected' | 'missing' | 'off'
 
 function engine(
   on: On,
-  answer: McpToolResult,
+  /** What Spotify answers; a function for answers that change. */
+  answer: McpToolResult | (() => McpToolResult),
   hasApp = true,
   /** How the Spotify connector stands; a function for one that changes. */
   connector: Connector | (() => Connector) = 'connected',
@@ -69,6 +70,8 @@ function engine(
 ) {
   const { stored = {}, installed = '0.3.0', published = installed, env = {}, fetched } = extra
   const ran: string[][] = []
+  // The time of each ask for what plays.
+  const asked: number[] = []
   const clock = mock.clock(on, { now: 1_000 })
   mock.store(on, stored)
   mock.env(on, env)
@@ -103,7 +106,11 @@ function engine(
             : { isConnected: false, reason: 'unlisted', message: 'No such server.' },
     }
   })
-  on('mcp.call', () => ({ value: answer }))
+  on('mcp.call', (_, e) => {
+    if (e.tool === 'get_currently_playing') asked.push(clock.now())
+    return { value: typeof answer === 'function' ? answer() : answer }
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('process.run', (_, e) => {
     ran.push([...e.argv])
     const isAppCheck = e.argv[0] === 'reg.exe'
@@ -117,7 +124,7 @@ function engine(
       },
     }
   })
-  return { ran, clock }
+  return { ran, clock, asked }
 }
 
 const TRACK_URI = 'spotify:track:0KeDuUqEX3P0cKzRD5pEom'
@@ -382,5 +389,176 @@ test('nothing playing leaves the row out', async ($, on) => {
   const ui = await $.ui.mount(band('desktop'))
   expect(await ui.find({ type: 'Text', text: /Spotify|♫/ })).toBeFalsy()
   expect(await ui.find({ type: 'Svg' })).toBeFalsy()
+  await ui.unmount()
+})
+
+// --- One ask per computer, on a schedule, backing off, and pausing while away.
+
+const MIN = 60_000
+const SONG = {
+  title: 'If I Had $1,000,000',
+  artists: 'Barenaked Ladies',
+  durationMs: 266_733,
+  isPlaying: true,
+  uri: TRACK_URI,
+  url: TRACK_URL,
+}
+const BUSY_RESULT: McpToolResult = {
+  content: [{ type: 'text', text: "The connector's server is rate-limiting requests. You can try again." }],
+  isError: true,
+}
+const NOTHING: McpToolResult = { content: [{ type: 'text', text: '{}' }], isError: false }
+
+test("another session's fresh answer shows without asking Spotify", async ($, on) => {
+  const { clock, asked } = engine(on, PLAYING_RESULT, true, 'connected', {
+    stored: {
+      feed: {
+        playback: { status: 'playing', track: SONG, fetchedAt: 500 },
+        askedAt: 500,
+        nextAt: 15_500,
+        askingUntil: 0,
+        failures: 0,
+        asks: 7,
+      },
+    },
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  const ui = await $.ui.mount(band('desktop'))
+  expect((await ui.find({ type: 'Text', text: /If I Had/ }))?.text).toBe('If I Had $1,000,000')
+  await ui.unmount()
+  expect(asked).toEqual([])
+})
+
+test('a session already asking holds the others back', async ($, on) => {
+  const { clock, asked } = engine(on, PLAYING_RESULT, true, 'connected', {
+    stored: { feed: { playback: null, askedAt: 0, nextAt: 0, askingUntil: 10_000, failures: 0, asks: 0 } },
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(8_000)
+  expect(asked).toEqual([])
+
+  // Its turn ran out (it closed mid-ask, say): the next look takes it.
+  await clock.advance(2_000)
+  expect(asked).toEqual([11_000])
+})
+
+test('while a song plays, Spotify is asked every 15 seconds', async ($, on) => {
+  const { clock, asked } = engine(on, PLAYING_RESULT)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(MIN)
+  expect(asked).toEqual([1_000, 17_000, 33_000, 49_000])
+})
+
+test('with nothing playing, Spotify is asked once a minute', async ($, on) => {
+  const { clock, asked } = engine(on, NOTHING)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(2 * MIN - 1_000)
+  expect(asked).toEqual([1_000, 61_000])
+})
+
+test('told to slow down, it waits a minute, then two, and says so', async ($, on) => {
+  const { clock, asked } = engine(on, BUSY_RESULT)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount(band(surface))
+    expect((await ui.find({ type: 'Text', text: /Spotify/ }))?.text).toBe('Spotify is busy · trying again in 1m')
+    expect(await ui.find({ type: 'Button', key: 'retry' })).toBeTruthy()
+    await ui.unmount()
+  }
+
+  await clock.advance(MIN + 1_000)
+  expect(asked).toEqual([1_000, 61_000])
+  await clock.advance(2 * MIN - 2_000)
+  expect(asked).toEqual([1_000, 61_000])
+  await clock.advance(2_000)
+  expect(asked).toEqual([1_000, 61_000, 181_000])
+
+  // Retry asks straight away, whatever the wait.
+  const ui = await $.ui.mount(band('desktop'))
+  await ui.press({ key: 'retry' })
+  expect(asked).toHaveLength(4)
+  await ui.unmount()
+})
+
+test('a passing error keeps the song up; a lasting one says what went wrong', async ($, on) => {
+  let calls = 0
+  const { clock } = engine(on, () =>
+    ++calls === 1 ? PLAYING_RESULT : { content: [{ type: 'text', text: 'Server error' }], isError: true },
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(16_000) // The second ask, which fails.
+  expect(calls).toBe(2)
+  const kept = await $.ui.mount(band('desktop'))
+  expect(await kept.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()
+  await kept.unmount()
+
+  await clock.advance(4 * MIN) // Past two minutes since Spotify last showed the song.
+  const failed = await $.ui.mount(band('desktop'))
+  expect((await failed.find({ type: 'Text', text: /Spotify/ }))?.text).toMatch(/^Spotify unavailable · Server error/)
+  await failed.unmount()
+})
+
+test('quiet for 15 minutes, Spotify is asked every 5', async ($, on) => {
+  const { clock, asked } = engine(on, PLAYING_RESULT)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(16 * MIN)
+  const before = asked.length
+  await clock.advance(20 * MIN)
+  expect(asked.length - before).toBeGreaterThanOrEqual(3)
+  expect(asked.length - before).toBeLessThanOrEqual(4)
+})
+
+// A prompt the person sends at the terminal, or one a schedule sends.
+const prompt = (kind: 'composer' | 'scheduled-trigger') => ({
+  text: 'hello',
+  wait: false,
+  origin: { kind },
+}) as const
+
+test('away an hour, it stops asking and says so; a prompt brings it back', async ($, on) => {
+  const { clock, asked } = engine(on, PLAYING_RESULT)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(61 * MIN)
+  const before = asked.length
+  await clock.advance(30 * MIN)
+  expect(asked.length).toBe(before)
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount(band(surface))
+    expect((await ui.find({ type: 'Text', text: /Spotify/ }))?.text).toBe(
+      "Spotify tracking paused · resumes when you're back in Claude",
+    )
+    expect(await ui.find({ type: 'Button', key: 'resume' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /If I Had/ })).toBeFalsy()
+    await ui.unmount()
+  }
+
+  // A schedule's prompt isn't someone being here.
+  await $.prompt.submit(prompt('scheduled-trigger'))
+  await clock.advance(4_000)
+  expect(asked.length).toBe(before)
+
+  await $.prompt.submit(prompt('composer'))
+  await clock.advance(2_000)
+  expect(asked.length).toBe(before + 1)
+  const back = await $.ui.mount(band('desktop'))
+  expect(await back.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()
+  await back.unmount()
+})
+
+test('Resume on the paused row asks Spotify again', async ($, on) => {
+  const { clock, asked } = engine(on, PLAYING_RESULT)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(61 * MIN)
+  const before = asked.length
+
+  const ui = await $.ui.mount(band('desktop'))
+  await ui.press({ key: 'resume' })
+  expect(asked.length).toBe(before + 1)
+  expect(await ui.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()
   await ui.unmount()
 })
