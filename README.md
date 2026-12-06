@@ -7,11 +7,11 @@ A row above the prompt in Claude Code that shows what's playing on Spotify while
 - **Open in Spotify** opens the track in the Spotify app when it's installed, and on the web when it isn't.
 - **♡** saves the track to your Spotify library (point at it to see what it does).
 - The row hides itself when nothing is playing.
-- `/now-playing` hides the row, or brings it back.
+- `/now-playing` hides the row, or brings it back. A hidden row stays hidden in new sessions too, and Spotify isn't asked while it's hidden.
 
 ## Before you install
 
-- **The Spotify connector, added and signed in.** In Claude, go to Settings → Connectors and add Spotify. Without it, the row tells you it needs the connector.
+- **The Spotify connector, added and signed in.** At claude.ai (or in the desktop app), go to Settings → Connectors and add Spotify. Without it, the row tells you it needs the connector; it picks the connector up within 10 seconds of it appearing, or straight away with **Retry**.
 - **Claude Code**, in a terminal or in the desktop app's Code tab.
 
 Spotify keeps the details of some tracks from its connector for licensing reasons. For those, the row says it can't tell you what's playing, with a link to Spotify's feature-suggestion page.
@@ -33,6 +33,17 @@ claude plugin install now-playing --marketplace dmchale/claude-now-playing
 ```
 
 In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `dmchale/claude-now-playing`, then Add plugin.
+
+## Updating
+
+Claude Code keeps its own copy of the mod and doesn't fetch new versions of marketplaces you add yourself unless you ask. To update by hand:
+
+```
+claude plugin marketplace update claude-now-playing
+claude plugin update now-playing@claude-now-playing
+```
+
+then restart Claude Code. To get updates automatically instead, run `/plugin`, open the `claude-now-playing` marketplace, and turn on auto-update.
 
 ## How it works
 

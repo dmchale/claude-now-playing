@@ -50,9 +50,11 @@ function engine(
   answer: McpToolResult,
   hasApp = true,
   connector: 'connected' | 'missing' | 'off' = 'connected',
+  stored: Record<string, unknown> = {},
 ) {
   const ran: string[][] = []
   mock.clock(on, { now: 1_000 })
+  mock.store(on, stored)
   on('command.register', () => ({ value: { command: 'now-playing' } }))
   on('ui.panes', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -162,7 +164,7 @@ test('without the Spotify connector, the row says where to add it', async ($, on
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount(band(surface))
     expect((await ui.find({ type: 'Text', text: /connector/ }))?.text).toBe(
-      'Now Playing needs the Spotify connector · add it in Settings → Connectors',
+      'Now Playing needs the Spotify connector · add it at claude.ai → Settings → Connectors',
     )
     expect(await ui.find({ type: 'Button', key: 'retry' })).toBeTruthy()
     await expectLogo(ui, surface)
@@ -193,11 +195,27 @@ test('/now-playing hides the row and shows it again', async ($, on) => {
   engine(on, { content: [{ type: 'text', text: PLAYING }], isError: false })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  expect((await $.command.run(TYPED)).text).toMatch(/hidden/)
+  expect((await $.command.run(TYPED)).text).toMatch(/hidden, here and in new sessions/)
   const hidden = await $.ui.mount(band('desktop'))
   expect(await hidden.find({ type: 'Text', text: /If I Had/ })).toBeFalsy()
   await hidden.unmount()
 
+  expect((await $.command.run(TYPED)).text).toMatch(/shown/)
+  const shown = await $.ui.mount(band('desktop'))
+  expect(await shown.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()
+  await shown.unmount()
+})
+
+test('a row hidden in an earlier session stays hidden until /now-playing', async ($, on) => {
+  const playing = { content: [{ type: 'text' as const, text: PLAYING }], isError: false }
+  engine(on, playing, true, 'connected', { isHidden: true })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const hidden = await $.ui.mount(band('desktop'))
+  expect(await hidden.find({ type: 'Text', text: /If I Had/ })).toBeFalsy()
+  await hidden.unmount()
+
+  // Shown again, with the track filled in straight away.
   expect((await $.command.run(TYPED)).text).toMatch(/shown/)
   const shown = await $.ui.mount(band('desktop'))
   expect(await shown.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()

@@ -190,7 +190,10 @@ let isPolling = false
 type Found = { server: string } | { auth: string } | { missing: string } | { error: string }
 
 // What the row says when the person has no Spotify connector, or has it off.
-const NO_CONNECTOR = 'Now Playing needs the Spotify connector · add it in Settings → Connectors'
+// claude.ai's settings, not the app's: the terminal has no Settings to open.
+const NO_CONNECTOR = 'Now Playing needs the Spotify connector · add it at claude.ai → Settings → Connectors'
+// The $.store key that keeps the row hidden in later sessions too.
+const HIDDEN_KEY = 'isHidden'
 const CONNECTOR_OFF = 'Turn on the Spotify connector for this session to see Now Playing'
 
 /** Finds the name the Spotify connector answers to, once per load. */
@@ -227,6 +230,8 @@ async function findServer($: EngineInterface): Promise<Found> {
 /** Asks Spotify what is playing and stores it; one at a time. */
 async function poll($: EngineInterface) {
   if (isPolling) return
+  // Hidden: no row to feed, so Spotify isn't asked.
+  if (await read($, isHidden)) return
   isPolling = true
   try {
     const fetchedAt = await $.clock.now()
@@ -374,10 +379,31 @@ async function closeOldPane($: EngineInterface) {
   if (panes.some(pane => pane.id === OLD_PANE)) await $.ui.close({ id: OLD_PANE })
 }
 
-/** Shows or hides the row; answers what it did. */
+/** Whether the person hid the row in an earlier session. */
+async function wasHidden($: EngineInterface): Promise<boolean> {
+  try {
+    return (await $.store.get(HIDDEN_KEY)) === true
+  } catch {
+    return false
+  }
+}
+
+/** Shows or hides the row, in this session and later ones; answers what it did. */
 async function toggle($: EngineInterface) {
   const hidden = await update($, isHidden, was => !was)
-  return hidden ? 'Now Playing row hidden. /now-playing brings it back.' : 'Now Playing row shown.'
+  let isKept = true
+  try {
+    await $.store.set(HIDDEN_KEY, hidden)
+  } catch {
+    isKept = false // The store was busy: this session still follows the command.
+  }
+  if (!hidden) {
+    await poll($) // Spotify wasn't asked while hidden: fill the row now.
+    return 'Now Playing row shown.'
+  }
+  return isKept
+    ? 'Now Playing row hidden, here and in new sessions. /now-playing brings it back.'
+    : 'Now Playing row hidden for this session. /now-playing brings it back.'
 }
 
 export const register: Register = on => {
@@ -390,6 +416,9 @@ export const register: Register = on => {
     const info = await $.session.info()
     host = { platform: info.platform ?? 'unknown', isHosted: info.isHosted ?? false }
     hasApp = undefined
+    // Hidden in an earlier session: stays hidden until /now-playing.
+    const isStillHidden = await wasHidden($)
+    await update($, isHidden, () => isStillHidden)
 
     $.clock.every(TICK_MS, () => void tick($))
     $.clock.every(POLL_MS, () => void poll($))
