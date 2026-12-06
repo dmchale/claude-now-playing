@@ -21,6 +21,13 @@ const SPOTIFY_ICON =
 const SAVE_HINT = 'save-hint'
 // The names the Spotify connector may be listed under in /mcp.
 const SERVER_NAMES = ['claude.ai Spotify', 'Spotify']
+// Where the newest published version is read from, and where the update steps are.
+const LATEST_URL =
+  'https://raw.githubusercontent.com/dmchale/claude-now-playing/main/.claude-plugin/plugin.json'
+const UPDATING_URL = 'https://github.com/dmchale/claude-now-playing#updating'
+// GitHub is asked once a day at most, across sessions; the answer waits in $.store.
+const UPDATE_CHECK_KEY = 'updateCheck'
+const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000
 
 // Change the tag when Playback's fields change: it declines what an earlier
 // version stored, which outlives a reload.
@@ -31,6 +38,8 @@ const playback = atom(
 )
 const now = atom({ plugin: 'now-playing', key: 'now' } as const, 0)
 const isHidden = atom({ plugin: 'now-playing', key: 'isHidden' } as const, false)
+// A newer version on GitHub than the one running, or null.
+const newer = atom({ plugin: 'now-playing', key: 'newer' } as const, null as string | null)
 
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj =>
@@ -379,6 +388,59 @@ async function closeOldPane($: EngineInterface) {
   if (panes.some(pane => pane.id === OLD_PANE)) await $.ui.close({ id: OLD_PANE })
 }
 
+/** A version's numbers, from "1.2.3" (a leading "v" allowed). */
+function versionParts(v: string): number[] | undefined {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim())
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined
+}
+
+/** Whether `latest` is a later version than `current`. */
+function isNewer(latest: string, current: string): boolean {
+  const a = versionParts(latest)
+  const b = versionParts(current)
+  if (!a || !b) return false
+  for (let i = 0; i < 3; i++) {
+    const x = a[i] ?? 0
+    const y = b[i] ?? 0
+    if (x !== y) return x > y
+  }
+  return false
+}
+
+/** The version this copy of the mod was installed at, from its own plugin.json. */
+async function ownVersion($: EngineInterface): Promise<string | undefined> {
+  const text = await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)
+  return typeof text === 'string' ? str(obj(JSON.parse(text)).version) : undefined
+}
+
+/**
+ * Notes a newer published version for the row. Asks GitHub once a day at
+ * most; sends nothing about the person. Skipped where Claude Code is told to
+ * keep to essential traffic.
+ */
+async function checkForUpdate($: EngineInterface) {
+  try {
+    if (await $.env.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC')) return
+    const current = await ownVersion($)
+    if (!current) return
+    const t = await $.clock.now()
+    const held = obj(await $.store.get(UPDATE_CHECK_KEY))
+    let latest: string | undefined
+    if (typeof held.checkedAt === 'number' && t - held.checkedAt < UPDATE_CHECK_MS) {
+      latest = str(held.latest)
+    } else {
+      const res = await $.http.fetch(LATEST_URL)
+      if (!res.ok) return
+      latest = str(obj(JSON.parse(res.text)).version)
+      await $.store.set(UPDATE_CHECK_KEY, { checkedAt: t, latest: latest ?? null })
+    }
+    const found = latest !== undefined && isNewer(latest, current) ? latest : null
+    await update($, newer, () => found)
+  } catch {
+    // Offline, or GitHub didn't answer: the next check tries again.
+  }
+}
+
 /** Whether the person hid the row in an earlier session. */
 async function wasHidden($: EngineInterface): Promise<boolean> {
   try {
@@ -422,8 +484,11 @@ export const register: Register = on => {
 
     $.clock.every(TICK_MS, () => void tick($))
     $.clock.every(POLL_MS, () => void poll($))
+    // Long sessions look again; the store keeps GitHub to once a day.
+    $.clock.every(UPDATE_CHECK_MS / 4, () => void checkForUpdate($))
     void poll($)
     void closeOldPane($)
+    void checkForUpdate($)
 
     return next(e)
   })
@@ -513,6 +578,7 @@ export const register: Register = on => {
           ? ` · ${clockText(duration)}`
           : ` · ${clockText(progress)} / ${clockText(duration)}`
     const by = `${track.artists ? ` · ${track.artists}` : ''}${time}${track.isPlaying ? '' : ' · paused'}`
+    const latest = await read($, newer)
 
     return (
       <Box flexDirection="row" alignItems="center" justifyContent="space-between" width="100%" gap={1}>
@@ -532,6 +598,7 @@ export const register: Register = on => {
         </Box>
         {/* The actions, held to the right edge. */}
         <Box key="actions" flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+          {latest && <Link key="update" href={UPDATING_URL} label={`Update available (${latest})`} />}
           {track.uri && (
             // Hidden until the pointer is on the heart, which shares its group.
             // It sits left of the buttons, so showing it moves neither.

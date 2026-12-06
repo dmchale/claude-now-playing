@@ -36,7 +36,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 ## Updating
 
-Claude Code keeps its own copy of the mod and doesn't fetch new versions of marketplaces you add yourself unless you ask. To update by hand:
+When a newer version is published, the row shows **Update available (x.y.z)**, linking here. Claude Code keeps its own copy of the mod and doesn't fetch new versions of marketplaces you add yourself unless you ask. To update by hand:
 
 ```
 claude plugin marketplace update claude-now-playing
@@ -47,7 +47,7 @@ then restart Claude Code. To get updates automatically instead, run `/plugin`, o
 
 ## How it works
 
-The mod is a Claude Code hooks module, `hooks/register.tsx`. Every 10 seconds it asks the Spotify connector what's playing (`get_currently_playing`), and the ♡ calls `save_to_library`. It runs a command on your computer only when you press **Open in Spotify**: it checks whether something handles `spotify:` links, then hands the link to the system (`reg.exe` and `rundll32.exe` on Windows, `open` on macOS, `xdg-mime` and `xdg-open` on Linux).
+The mod is a Claude Code hooks module, `hooks/register.tsx`. Every 10 seconds it asks the Spotify connector what's playing (`get_currently_playing`), and the ♡ calls `save_to_library`. Once a day at most it reads this repository's `.claude-plugin/plugin.json` from GitHub to see whether a newer version is out; it sends nothing about you, and it skips this when `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set. It runs a command on your computer only when you press **Open in Spotify**: it checks whether something handles `spotify:` links, then hands the link to the system (`reg.exe` and `rundll32.exe` on Windows, `open` on macOS, `xdg-mime` and `xdg-open` on Linux).
 
 Tests are in `tests/`; run them with `claude plugin test .`.
 

@@ -33,6 +33,8 @@ declare module 'claude-code' {
       playback: Shaped<Playback>
       now: number
       isHidden: boolean
+      /** A newer version on GitHub than the one running, or null. */
+      newer: string | null
     }
   }
 }

@@ -40,6 +40,18 @@ const band = (surface: 'desktop' | 'terminal') =>
     },
   }) as const
 
+type Extra = {
+  /** What the mod's store holds from earlier sessions. */
+  stored?: Record<string, unknown>
+  /** The version in the mod's own plugin.json. */
+  installed?: string
+  /** The version GitHub publishes; null when GitHub answers 404. */
+  published?: string | null
+  env?: Record<string, string>
+  /** Collects each URL the mod fetched. */
+  fetched?: string[]
+}
+
 /**
  * Stands in for the engine and Spotify's connector, answering with `answer`,
  * on a local Windows machine where `hasApp` says whether Spotify's app is
@@ -50,11 +62,26 @@ function engine(
   answer: McpToolResult,
   hasApp = true,
   connector: 'connected' | 'missing' | 'off' = 'connected',
-  stored: Record<string, unknown> = {},
+  extra: Extra = {},
 ) {
+  const { stored = {}, installed = '0.3.0', published = installed, env = {}, fetched } = extra
   const ran: string[][] = []
-  mock.clock(on, { now: 1_000 })
+  const clock = mock.clock(on, { now: 1_000 })
   mock.store(on, stored)
+  mock.env(on, env)
+  // The one file the mod reads: its own plugin.json (the path in the host's own spelling).
+  on('fs.read', (_, e) => ({
+    value: /plugin\.json$/.test(e.path) ? JSON.stringify({ version: installed }) : '',
+  }))
+  on('http.fetch', (_, e) => {
+    fetched?.push(e.url)
+    return {
+      value:
+        published === null
+          ? { status: 404, ok: false, headers: {}, text: '404: Not Found' }
+          : { status: 200, ok: true, headers: {}, text: JSON.stringify({ version: published }) },
+    }
+  })
   on('command.register', () => ({ value: { command: 'now-playing' } }))
   on('ui.panes', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -84,7 +111,7 @@ function engine(
       },
     }
   })
-  return ran
+  return { ran, clock }
 }
 
 const TRACK_URI = 'spotify:track:0KeDuUqEX3P0cKzRD5pEom'
@@ -125,7 +152,7 @@ async function expectLogo(
 }
 
 test('Open in Spotify opens the app when it is installed', async ($, on) => {
-  const ran = engine(on, { content: [{ type: 'text', text: PLAYING }], isError: false })
+  const { ran } = engine(on, { content: [{ type: 'text', text: PLAYING }], isError: false })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   const ui = await $.ui.mount(band('desktop'))
@@ -138,7 +165,7 @@ test('Open in Spotify opens the app when it is installed', async ($, on) => {
 })
 
 test('Open in Spotify falls back to the web without the app', async ($, on) => {
-  const ran = engine(on, { content: [{ type: 'text', text: PLAYING }], isError: false }, false)
+  const { ran } = engine(on, { content: [{ type: 'text', text: PLAYING }], isError: false }, false)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   const ui = await $.ui.mount(band('desktop'))
@@ -208,7 +235,7 @@ test('/now-playing hides the row and shows it again', async ($, on) => {
 
 test('a row hidden in an earlier session stays hidden until /now-playing', async ($, on) => {
   const playing = { content: [{ type: 'text' as const, text: PLAYING }], isError: false }
-  engine(on, playing, true, 'connected', { isHidden: true })
+  engine(on, playing, true, 'connected', { stored: { isHidden: true } })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   const hidden = await $.ui.mount(band('desktop'))
@@ -220,6 +247,77 @@ test('a row hidden in an earlier session stays hidden until /now-playing', async
   const shown = await $.ui.mount(band('desktop'))
   expect(await shown.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()
   await shown.unmount()
+})
+
+const PLAYING_RESULT: McpToolResult = { content: [{ type: 'text', text: PLAYING }], isError: false }
+const LATEST_URL =
+  'https://raw.githubusercontent.com/dmchale/claude-now-playing/main/.claude-plugin/plugin.json'
+const DAY_MS = 24 * 60 * 60 * 1000
+
+test('a newer version on GitHub puts an update link in the row', async ($, on) => {
+  const fetched: string[] = []
+  const { clock } = engine(on, PLAYING_RESULT, true, 'connected', { installed: '0.3.0', published: '0.4.0', fetched })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle() // The check runs in the background after start.
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount(band(surface))
+    const link = await ui.find({ type: 'Link' })
+    expect(link?.props.label).toBe('Update available (0.4.0)')
+    expect(link?.props.href).toBe('https://github.com/dmchale/claude-now-playing#updating')
+    await ui.unmount()
+  }
+  expect(fetched).toEqual([LATEST_URL])
+})
+
+for (const [published, why] of [
+  ['0.3.0', 'the same version'],
+  ['0.2.9', 'an older version'],
+  [null, 'no answer from GitHub'],
+] as const) {
+  test(`${why} on GitHub adds no update link`, async ($, on) => {
+    const { clock } = engine(on, PLAYING_RESULT, true, 'connected', { installed: '0.3.0', published })
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await clock.settle()
+    const ui = await $.ui.mount(band('desktop'))
+    expect(await ui.find({ type: 'Text', text: /If I Had/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Link' })).toBeFalsy()
+    await ui.unmount()
+  })
+}
+
+test('GitHub is asked at most once a day, across sessions', async ($, on) => {
+  const fetched: string[] = []
+  const { clock } = engine(on, PLAYING_RESULT, true, 'connected', {
+    installed: '0.3.0',
+    published: '0.9.0', // What GitHub would say now; the stored answer stands.
+    stored: { updateCheck: { checkedAt: 1_000 - DAY_MS / 2, latest: '0.4.0' } },
+    fetched,
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  const ui = await $.ui.mount(band('desktop'))
+  expect((await ui.find({ type: 'Link' }))?.props.label).toBe('Update available (0.4.0)')
+  await ui.unmount()
+  expect(fetched).toEqual([])
+})
+
+test('no update check where Claude Code keeps to essential traffic', async ($, on) => {
+  const fetched: string[] = []
+  const { clock } = engine(on, PLAYING_RESULT, true, 'connected', {
+    installed: '0.3.0',
+    published: '0.4.0',
+    env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+    fetched,
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  const ui = await $.ui.mount(band('desktop'))
+  expect(await ui.find({ type: 'Link' })).toBeFalsy()
+  await ui.unmount()
+  expect(fetched).toEqual([])
 })
 
 test('a track Spotify restricts says so instead of showing the error', async ($, on) => {
