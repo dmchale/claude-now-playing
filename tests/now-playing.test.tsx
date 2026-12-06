@@ -57,11 +57,14 @@ type Extra = {
  * on a local Windows machine where `hasApp` says whether Spotify's app is
  * installed. Returns the commands the mod ran on that machine.
  */
+type Connector = 'connected' | 'missing' | 'off'
+
 function engine(
   on: On,
   answer: McpToolResult,
   hasApp = true,
-  connector: 'connected' | 'missing' | 'off' = 'connected',
+  /** How the Spotify connector stands; a function for one that changes. */
+  connector: Connector | (() => Connector) = 'connected',
   extra: Extra = {},
 ) {
   const { stored = {}, installed = '0.3.0', published = installed, env = {}, fetched } = extra
@@ -89,14 +92,17 @@ function engine(
     value: { transcriptPath: '/t.jsonl', platform: 'windows', isHosted: false },
   }))
   on('tool.list', () => ({ value: [] }))
-  on('mcp.connect', (_, e) => ({
-    value:
-      connector === 'connected'
-        ? { isConnected: true, server: e.server }
-        : connector === 'off'
-          ? { isConnected: false, reason: 'disabled', message: 'The server is turned off.' }
-          : { isConnected: false, reason: 'unlisted', message: 'No such server.' },
-  }))
+  on('mcp.connect', (_, e) => {
+    const now = typeof connector === 'function' ? connector() : connector
+    return {
+      value:
+        now === 'connected'
+          ? { isConnected: true, server: e.server }
+          : now === 'off'
+            ? { isConnected: false, reason: 'disabled', message: 'The server is turned off.' }
+            : { isConnected: false, reason: 'unlisted', message: 'No such server.' },
+    }
+  })
   on('mcp.call', () => ({ value: answer }))
   on('process.run', (_, e) => {
     ran.push([...e.argv])
@@ -184,9 +190,41 @@ test('a phone gets the plain web link, which it opens in its own app', async ($,
   await ui.unmount()
 })
 
-test('without the Spotify connector, the row says where to add it', async ($, on) => {
-  engine(on, { content: [], isError: false }, true, 'missing')
+const STARTUP_GRACE_MS = 30_000
+
+test('while the session starts, a connector not listed yet reads as connecting', async ($, on) => {
+  const { clock } = engine(on, { content: [], isError: false }, true, 'missing')
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount(band(surface))
+    expect((await ui.find({ type: 'Text', text: /Spotify/ }))?.text).toBe('Connecting to Spotify…')
+    expect(await ui.find({ type: 'Text', text: /needs the Spotify connector/ })).toBeFalsy()
+    await expectLogo(ui, surface)
+    await ui.unmount()
+  }
+})
+
+test('a connector that joins a few seconds in goes straight to the track', async ($, on) => {
+  let connector: Connector = 'missing'
+  const playing = { content: [{ type: 'text' as const, text: PLAYING }], isError: false }
+  const { clock } = engine(on, playing, true, () => connector)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  connector = 'connected'
+  await clock.advance(2_000) // The next quick look, well before the 10-second poll.
+  const ui = await $.ui.mount(band('desktop'))
+  expect((await ui.find({ type: 'Text', text: /If I Had/ }))?.text).toBe('If I Had $1,000,000')
+  await ui.unmount()
+})
+
+test('without the Spotify connector, the row says where to add it', async ($, on) => {
+  const { clock } = engine(on, { content: [], isError: false }, true, 'missing')
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  // Past the startup wait: by now a connector would have joined.
+  await clock.advance(STARTUP_GRACE_MS + 1_000)
 
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount(band(surface))

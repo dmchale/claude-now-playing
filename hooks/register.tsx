@@ -195,8 +195,22 @@ function clockText(ms: number): string {
 // The module's own variables start over on each reload; $.state does not.
 let server: string | undefined
 let isPolling = false
+// When this session (or this load of the mod) started, by $.clock.now().
+let startedAt = 0
 
-type Found = { server: string } | { auth: string } | { missing: string } | { error: string }
+// Claude Code joins claude.ai connectors a few seconds into a session, and
+// until then Spotify's isn't listed. So for a while after start, a connector
+// not listed yet or not answering yet reads as connecting, asked again often.
+const STARTUP_GRACE_MS = 30_000
+const STARTUP_POLL_MS = 2_000
+const CONNECTING = 'Connecting to Spotify…'
+
+/** `isUnlisted`: no Spotify connector listed at all (yet). */
+type Found =
+  | { server: string }
+  | { auth: string }
+  | { missing: string; isUnlisted: boolean }
+  | { error: string }
 
 // What the row says when the person has no Spotify connector, or has it off.
 // claude.ai's settings, not the app's: the terminal has no Settings to open.
@@ -231,9 +245,26 @@ async function findServer($: EngineInterface): Promise<Found> {
     if (got.reason === 'disabled') isOff = true
     else lastReason = got.message
   }
-  if (!isListed) return { missing: NO_CONNECTOR }
-  if (isOff) return { missing: CONNECTOR_OFF }
+  if (!isListed) return { missing: NO_CONNECTOR, isUnlisted: true }
+  if (isOff) return { missing: CONNECTOR_OFF, isUnlisted: false }
   return { error: lastReason }
+}
+
+/** Shows "connecting" while the session starts, keeping any track already shown. */
+async function stillConnecting($: EngineInterface, fetchedAt: number) {
+  await update($, playback, (prev): Playback =>
+    prev.track ? prev : { status: 'loading', track: null, fetchedAt },
+  )
+}
+
+/** Asks again every few seconds while the session starts and the row still waits. */
+async function startupPoll($: EngineInterface, timer: { cancel: () => void }) {
+  const t = await $.clock.now()
+  if (t - startedAt >= STARTUP_GRACE_MS) {
+    timer.cancel()
+    return
+  }
+  if ((await read($, playback)).status === 'loading') await poll($)
 }
 
 /** Asks Spotify what is playing and stores it; one at a time. */
@@ -244,6 +275,7 @@ async function poll($: EngineInterface) {
   isPolling = true
   try {
     const fetchedAt = await $.clock.now()
+    const isStarting = fetchedAt - startedAt < STARTUP_GRACE_MS
     const found = await findServer($)
     if ('auth' in found) {
       await update($, playback, (): Playback => ({
@@ -252,12 +284,21 @@ async function poll($: EngineInterface) {
       return
     }
     if ('missing' in found) {
+      // Not listed yet may only mean not joined yet; turned off is certain.
+      if (found.isUnlisted && isStarting) {
+        await stillConnecting($, fetchedAt)
+        return
+      }
       await update($, playback, (): Playback => ({
         status: 'missing', track: null, fetchedAt, message: found.missing,
       }))
       return
     }
     if ('error' in found) {
+      if (isStarting) {
+        await stillConnecting($, fetchedAt)
+        return
+      }
       await update($, playback, (): Playback => ({
         status: 'error', track: null, fetchedAt, message: found.error,
       }))
@@ -278,6 +319,10 @@ async function poll($: EngineInterface) {
     const fresh = fromError(message, fetchedAt)
     // Look the connector up again next time unless it simply refused this track.
     if (fresh.status !== 'playing') server = undefined
+    if (fresh.status === 'error' && fetchedAt - startedAt < STARTUP_GRACE_MS) {
+      await stillConnecting($, fetchedAt)
+      return
+    }
     await update($, playback, (): Playback => fresh)
   } finally {
     isPolling = false
@@ -482,8 +527,10 @@ export const register: Register = on => {
     const isStillHidden = await wasHidden($)
     await update($, isHidden, () => isStillHidden)
 
+    startedAt = await $.clock.now()
     $.clock.every(TICK_MS, () => void tick($))
     $.clock.every(POLL_MS, () => void poll($))
+    const fast = $.clock.every(STARTUP_POLL_MS, () => void startupPoll($, fast))
     // Long sessions look again; the store keeps GitHub to once a day.
     $.clock.every(UPDATE_CHECK_MS / 4, () => void checkForUpdate($))
     void poll($)
@@ -501,7 +548,6 @@ export const register: Register = on => {
     if (
       e.props.hasSurvey ||
       (await read($, isHidden)) ||
-      p.status === 'loading' ||
       p.status === 'idle'
     ) {
       return next(e)
@@ -517,6 +563,18 @@ export const register: Register = on => {
       ) : (
         <Text color={SPOTIFY_GREEN}>♫</Text>
       )
+
+    if (p.status === 'loading') {
+      // The first look, or the connector still joining the session.
+      return (
+        <Box flexDirection="row" alignItems="center" gap={1}>
+          {logo}
+          <Text dimColor wrap="truncate-end">
+            {CONNECTING}
+          </Text>
+        </Box>
+      )
+    }
 
     if (p.status === 'auth' || p.status === 'error' || p.status === 'missing') {
       const said =
