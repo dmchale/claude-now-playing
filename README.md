@@ -69,6 +69,10 @@ Tests are in `tests/`; run them with `claude plugin test .`.
 
 The Spotify icon's shape comes from [Simple Icons](https://simpleicons.org/) (CC0). Spotify is a trademark of Spotify AB; this mod is not affiliated with or endorsed by Spotify.
 
+## Feedback
+
+Issues are welcome; I'm not taking pull requests. See [CONTRIBUTING](CONTRIBUTING.md).
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
