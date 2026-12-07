@@ -1,8 +1,14 @@
 # Now Playing for Claude Code
 
-A row above the prompt in Claude Code that shows what's playing on Spotify while you work:
+A row above the prompt in Claude Code that shows what's playing on Spotify while you work.
 
-**[Spotify logo] If I Had $1,000,000** · Barenaked Ladies · 4:26  Open in Spotify  ♡
+In a terminal:
+
+![The Now Playing row above the prompt in a terminal: If I Had $1,000,000 by Barenaked Ladies, 4:26, with Open in Spotify and a heart on the right](docs/screenshot-terminal.png)
+
+In the desktop app's Code tab:
+
+![The Now Playing row above the prompt box in the Claude desktop app: the Spotify logo, If I Had $1,000,000 by Barenaked Ladies, 4:26, with Open in Spotify and a heart on the right](docs/screenshot-desktop.png)
 
 - **Open in Spotify** opens the track in the Spotify app when it's installed, and on the web when it isn't.
 - **♡** saves the track to your Spotify library (point at it to see what it does).
