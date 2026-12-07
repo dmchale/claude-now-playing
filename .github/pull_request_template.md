@@ -1,0 +1,1 @@
+Thanks for the interest, but this project isn't accepting pull requests, and this one will most likely be closed without review. Please open an issue instead. See [CONTRIBUTING](../blob/main/CONTRIBUTING.md).

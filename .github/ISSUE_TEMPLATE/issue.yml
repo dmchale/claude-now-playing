@@ -1,0 +1,26 @@
+name: Bug or idea
+description: Something broke, looks odd, or could be better
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, or what would you like?
+      description: What you expected and what you saw instead. A screenshot of the row helps.
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where are you running it?
+      description: Terminal or desktop app, your OS, and the plugin version (in .claude-plugin/plugin.json).
+  - type: dropdown
+    id: connector
+    attributes:
+      label: Is the Spotify connector added and signed in?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+  - type: markdown
+    attributes:
+      value: Please don't paste tokens, account details, or anything else private.
