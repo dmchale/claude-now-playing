@@ -239,6 +239,8 @@ test('without the Spotify connector, the row says where to add it', async ($, on
       'Now Playing needs the Spotify connector · add it at claude.ai → Settings → Connectors',
     )
     expect(await ui.find({ type: 'Button', key: 'retry' })).toBeTruthy()
+    // With its chrome: a terminal draws `[ Retry ]`, not one more word of the sentence.
+    expect((await ui.find({ type: 'Button', key: 'retry' }))?.props.plain).toBeUndefined()
     await expectLogo(ui, surface)
     await ui.unmount()
   }
@@ -526,6 +528,8 @@ test('quiet 15 minutes, it stops asking and says so; a prompt brings it back', a
       "Spotify tracking paused · resumes when you're back in Claude",
     )
     expect(await ui.find({ type: 'Button', key: 'resume' })).toBeTruthy()
+    // With its chrome: a terminal draws `[ Resume ]`, not one more word of the sentence.
+    expect((await ui.find({ type: 'Button', key: 'resume' }))?.props.plain).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /If I Had/ })).toBeFalsy()
     await ui.unmount()
   }

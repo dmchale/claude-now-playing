@@ -814,13 +814,20 @@ export const register: Register = on => {
 
     if (await read($, isAway)) {
       // Nobody here for a while: Spotify isn't being asked, so no song is shown.
+      // The button keeps its chrome, `[ Resume ]` in a terminal: drawn plain, it
+      // read as the sentence's last word. It sits at the right edge, as the
+      // track row's actions do.
       return (
-        <Box flexDirection="row" alignItems="center" gap={1}>
-          {logo}
-          <Text dimColor wrap="truncate-end">
-            {PAUSED}
-          </Text>
-          <Button key="resume" label="Resume" plain dimColor onPress={() => resume($)} />
+        <Box flexDirection="row" alignItems="center" justifyContent="space-between" width="100%" gap={1}>
+          <Box key="said" flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+            {logo}
+            <Text dimColor wrap="truncate-end">
+              {PAUSED}
+            </Text>
+          </Box>
+          <Box key="actions" flexShrink={0}>
+            <Button key="resume" label="Resume" onPress={() => resume($)} />
+          </Box>
         </Box>
       )
     }
@@ -850,13 +857,18 @@ export const register: Register = on => {
               : reason
                 ? `Spotify unavailable · ${reason}`
                 : 'Spotify unavailable'
+      // Laid out as the paused row: what went wrong, and `[ Retry ]` at the right.
       return (
-        <Box flexDirection="row" alignItems="center" gap={1}>
-          {logo}
-          <Text dimColor wrap="truncate-end">
-            {said}
-          </Text>
-          <Button key="retry" label="Retry" plain dimColor onPress={() => refresh($)} />
+        <Box flexDirection="row" alignItems="center" justifyContent="space-between" width="100%" gap={1}>
+          <Box key="said" flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+            {logo}
+            <Text dimColor wrap="truncate-end">
+              {said}
+            </Text>
+          </Box>
+          <Box key="actions" flexShrink={0}>
+            <Button key="retry" label="Retry" onPress={() => refresh($)} />
+          </Box>
         </Box>
       )
     }

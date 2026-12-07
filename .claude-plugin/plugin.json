@@ -1,6 +1,6 @@
 {
   "name": "now-playing",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "A Now Playing row above the prompt, fed by the Spotify connector",
   "author": { "name": "dmchale" },
   "license": "MIT",
